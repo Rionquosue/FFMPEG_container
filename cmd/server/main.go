@@ -75,40 +75,41 @@ func startup(c service.Config) error {
 	if e != nil {
 		return errors.New("sandboxed ffmpeg unavailable")
 	}
+	encoders := string(data)
 	for _, codec := range []string{"libx264", "libvpx-vp9", "aac", "libopus", "libmp3lame", "png", "mjpeg"} {
-		if !strings.Contains(string(data), codec) {
+		if !strings.Contains(encoders, codec) {
 			return fmt.Errorf("missing encoder: %s", codec)
 		}
 	}
-	_, e = run(ctx, dir, "ffprobe", []string{"-version"})
-	if e != nil {
+	if _, e = run(ctx, dir, "ffprobe", []string{"-version"}); e != nil {
 		return errors.New("sandboxed ffprobe unavailable")
 	}
 	return nil
 }
+
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "healthcheck" {
 		os.Exit(healthcheck())
 	}
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	fatal := func(msg string, args ...any) {
+		log.Error(msg, args...)
+		os.Exit(1)
+	}
 	c, e := service.FromEnv()
 	if e != nil {
-		log.Error("configuration invalid", "reason", e.Error())
-		os.Exit(1)
+		fatal("configuration invalid", "reason", e.Error())
 	}
 	keys, e := service.LoadKeys(c.KeysFile)
 	if e != nil {
-		log.Error("API keys invalid")
-		os.Exit(1)
+		fatal("API keys invalid")
 	}
 	if e = startup(c); e != nil {
-		log.Error("startup refused", "reason", e.Error())
-		os.Exit(1)
+		fatal("startup refused", "reason", e.Error())
 	}
 	s, e := service.New(c, keys, &service.MediaProcessor{Config: c, Execute: service.Sandboxed(c)})
 	if e != nil {
-		log.Error("service initialization failed")
-		os.Exit(1)
+		fatal("service initialization failed")
 	}
 	server := &http.Server{Addr: c.Addr, Handler: s, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16384}
 	signals := make(chan os.Signal, 1)
@@ -208,7 +209,7 @@ func healthcheck() int {
 		return 1
 	}
 	r.Body.Close()
-	if r.StatusCode != 200 {
+	if r.StatusCode != http.StatusOK {
 		return 1
 	}
 	return 0

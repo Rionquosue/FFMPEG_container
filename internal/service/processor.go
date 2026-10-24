@@ -150,6 +150,14 @@ func faultAt(code, field string) *APIError {
 	f.Field = field
 	return f
 }
+
+// failure reports a timeout when the deadline caused the error, else f.
+func failure(ctx context.Context, f *APIError) *APIError {
+	if ctx.Err() != nil {
+		return fault("processing_timeout")
+	}
+	return f
+}
 func probeFault(e error) *APIError {
 	switch {
 	case errors.Is(e, errDuration):
@@ -169,28 +177,19 @@ func (p *MediaProcessor) Process(ctx context.Context, dir string, r Request, v P
 	f.Close()
 	m, e := p.probe(ctx, dir, input)
 	if e != nil {
-		if ctx.Err() != nil {
-			return nil, fault("processing_timeout")
-		}
-		return nil, probeFault(e)
+		return nil, failure(ctx, probeFault(e))
 	}
 	if claimed := r.declaredMIME; claimed != "" && claimed != "application/octet-stream" {
-		allowed := map[string][]string{
-			"mov,mp4,m4a,3gp,3g2,mj2": {"video/mp4", "video/quicktime", "audio/mp4"},
-			"matroska,webm":           {"video/webm", "audio/webm", "video/x-matroska"},
-			"png_pipe":                {"image/png"}, "jpeg_pipe": {"image/jpeg"},
-			"mp3": {"audio/mpeg"}, "wav": {"audio/wav", "audio/x-wav"},
-			"flac": {"audio/flac", "audio/x-flac"}, "ogg": {"audio/ogg", "video/ogg", "application/ogg"}, "aac": {"audio/aac"},
-		}
-		if !contains(allowed[m.Format], claimed) {
+		if !contains(formatMIMEs[m.Format], claimed) {
 			// The declared type does not match the detected format.
 			return nil, fault("unsupported_media")
 		}
 	}
 	if v.Width > 0 {
-		scale := math.Min(float64(v.Width)/float64(m.Width), float64(v.Height)/float64(m.Height))
+		sw, sh := float64(v.Width)/float64(m.Width), float64(v.Height)/float64(m.Height)
+		scale := math.Min(sw, sh)
 		if v.Fit == "cover" {
-			scale = math.Max(float64(v.Width)/float64(m.Width), float64(v.Height)/float64(m.Height))
+			scale = math.Max(sw, sh)
 		}
 		if m.Width == 0 || scale > 1 {
 			return nil, faultAt("upscale_not_allowed", "parameters.width")
@@ -205,11 +204,13 @@ func (p *MediaProcessor) Process(ctx context.Context, dir string, r Request, v P
 	if r.Operation == "thumbnail" && v.Timestamp >= m.Duration {
 		return nil, faultAt("range_out_of_bounds", "parameters.timestamp_seconds")
 	}
-	if r.Operation == "trim" && v.Start >= m.Duration {
-		return nil, faultAt("range_out_of_bounds", "parameters.start_seconds")
-	}
-	if r.Operation == "trim" && v.Start+v.Duration > m.Duration {
-		return nil, faultAt("range_out_of_bounds", "parameters.duration_seconds")
+	if r.Operation == "trim" {
+		if v.Start >= m.Duration {
+			return nil, faultAt("range_out_of_bounds", "parameters.start_seconds")
+		}
+		if v.Start+v.Duration > m.Duration {
+			return nil, faultAt("range_out_of_bounds", "parameters.duration_seconds")
+		}
 	}
 	if r.Operation == "extract_audio" && m.AudioCodec == "" {
 		return nil, fault("no_audio_track")
@@ -232,8 +233,7 @@ func (p *MediaProcessor) Process(ctx context.Context, dir string, r Request, v P
 		}
 		e = os.WriteFile(output, append(data, '\n'), 0600)
 	} else {
-		args := buildArgs(input, output, r, v, m, p.Config)
-		_, e = p.Execute(ctx, dir, "ffmpeg", args)
+		_, e = p.Execute(ctx, dir, "ffmpeg", buildArgs(input, output, r, v, m, p.Config))
 	}
 	if ctx.Err() != nil {
 		return nil, fault("processing_timeout")
@@ -248,10 +248,7 @@ func (p *MediaProcessor) Process(ctx context.Context, dir string, r Request, v P
 	if r.Operation != "metadata" {
 		out, e := p.probe(ctx, dir, output)
 		if e != nil {
-			if ctx.Err() != nil {
-				return nil, fault("processing_timeout")
-			}
-			return nil, fault("processing_failed")
+			return nil, failure(ctx, fault("processing_failed"))
 		}
 		if v.AudioMode == "remove" && out.AudioCodec != "" {
 			return nil, fault("processing_failed")
@@ -267,9 +264,23 @@ func (p *MediaProcessor) Process(ctx context.Context, dir string, r Request, v P
 	if e != nil {
 		return nil, fault("processing_failed")
 	}
-	types := map[string]string{"mp4": "video/mp4", "webm": "video/webm", "jpg": "image/jpeg", "png": "image/png", "m4a": "audio/mp4", "mp3": "audio/mpeg", "opus": "audio/ogg", "json": "application/json"}
-	return &Result{Type: types[r.Format], Size: n, SHA256: hex.EncodeToString(h.Sum(nil))}, nil
+	return &Result{Type: outputTypes[r.Format], Size: n, SHA256: hex.EncodeToString(h.Sum(nil))}, nil
 }
+
+// Lookup tables keyed by FFprobe format_name or output_format.
+var (
+	formatMIMEs = map[string][]string{
+		"mov,mp4,m4a,3gp,3g2,mj2": {"video/mp4", "video/quicktime", "audio/mp4"},
+		"matroska,webm":           {"video/webm", "audio/webm", "video/x-matroska"},
+		"png_pipe":                {"image/png"}, "jpeg_pipe": {"image/jpeg"},
+		"mp3": {"audio/mpeg"}, "wav": {"audio/wav", "audio/x-wav"},
+		"flac": {"audio/flac", "audio/x-flac"}, "ogg": {"audio/ogg", "video/ogg", "application/ogg"}, "aac": {"audio/aac"},
+	}
+	outputTypes  = map[string]string{"mp4": "video/mp4", "webm": "video/webm", "jpg": "image/jpeg", "png": "image/png", "m4a": "audio/mp4", "mp3": "audio/mpeg", "opus": "audio/ogg", "json": "application/json"}
+	outputMuxers = map[string]string{"mp4": "mp4", "webm": "webm", "jpg": "image2", "png": "image2", "m4a": "ipod", "mp3": "mp3", "opus": "ogg"}
+	audioCodecs  = map[string]string{"mp3": "libmp3lame", "m4a": "aac", "opus": "libopus", "mp4": "aac", "webm": "libopus"}
+)
+
 func buildArgs(input, output string, r Request, p Params, m metadata, c Config) []string {
 	fnum := func(v float64) string { return strconv.FormatFloat(v, 'f', 6, 64) }
 	args := []string{"-hide_banner", "-nostdin", "-y"}
@@ -325,8 +336,7 @@ func buildArgs(input, output string, r Request, p Params, m metadata, c Config) 
 		args = append(args, "-map", "0:V:0", "-frames:v", "1", "-an")
 	case "extract_audio":
 		args = append(args, "-map", "0:a:0", "-vn", "-ac", strconv.Itoa(p.Channels))
-		codec := map[string]string{"mp3": "libmp3lame", "m4a": "aac", "opus": "libopus"}[r.Format]
-		args = append(args, "-c:a", codec, "-b:a", strconv.Itoa(p.Bitrate)+"k")
+		args = append(args, "-c:a", audioCodecs[r.Format], "-b:a", strconv.Itoa(p.Bitrate)+"k")
 	case "remux":
 		args = append(args, "-map", "0:V:0")
 		args = append(args, audio...)
@@ -348,8 +358,7 @@ func buildArgs(input, output string, r Request, p Params, m metadata, c Config) 
 			args = append(args, "-c:v", "libvpx-vp9", "-b:v", "0", "-crf", strconv.Itoa(p.Quality))
 		}
 		if p.AudioMode != "remove" {
-			codec := map[string]string{"mp4": "aac", "webm": "libopus"}[r.Format]
-			args = append(args, "-c:a", codec, "-b:a", strconv.Itoa(p.Bitrate)+"k")
+			args = append(args, "-c:a", audioCodecs[r.Format], "-b:a", strconv.Itoa(p.Bitrate)+"k")
 			if m.Channels > 2 {
 				args = append(args, "-ac", "2")
 			}
@@ -362,7 +371,6 @@ func buildArgs(input, output string, r Request, p Params, m metadata, c Config) 
 			args = append(args, "-c:v", "png")
 		}
 	}
-	mux := map[string]string{"mp4": "mp4", "webm": "webm", "jpg": "image2", "png": "image2", "m4a": "ipod", "mp3": "mp3", "opus": "ogg"}[r.Format]
 	if r.Format == "mp4" || r.Format == "m4a" {
 		args = append(args, "-movflags", "+faststart")
 	}
@@ -372,7 +380,7 @@ func buildArgs(input, output string, r Request, p Params, m metadata, c Config) 
 	if r.Operation != "trim" {
 		args = append(args, "-t", fnum(c.MaxDuration))
 	}
-	return append(args, "-f", mux, output)
+	return append(args, "-f", outputMuxers[r.Format], output)
 }
 
 // boundedSize scales width × height so the longer edge is at most limit,
@@ -393,16 +401,13 @@ type cappedBuffer struct {
 }
 
 func (b *cappedBuffer) Write(v []byte) (int, error) {
-	n := len(v)
-	if b.Len()+n > b.limit {
-		remain := b.limit - b.Len()
-		if remain > 0 {
-			b.Buffer.Write(v[:remain])
-		}
-		return n, nil
+	// Excess bytes are dropped but reported as written so the child never blocks.
+	if remain := b.limit - b.Len(); len(v) > remain {
+		b.Buffer.Write(v[:max(remain, 0)])
+	} else {
+		b.Buffer.Write(v)
 	}
-	b.Buffer.Write(v)
-	return n, nil
+	return len(v), nil
 }
 func RunProcess(ctx context.Context, executable string, args []string, dir string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, executable, args...)

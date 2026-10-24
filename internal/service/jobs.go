@@ -115,6 +115,9 @@ func newID() string {
 	return hex.EncodeToString(b[:])
 }
 
+// idempotencyKey scopes an Idempotency-Key to the consumer that sent it.
+func idempotencyKey(owner, key string) string { return owner + "\x00" + key }
+
 func (s *Service) reserve(owner, key string, r Request, p Params) (*job, int, string) {
 	b, _ := json.Marshal(struct {
 		Operation  string
@@ -129,7 +132,7 @@ func (s *Service) reserve(owner, key string, r Request, p Params) (*job, int, st
 	if s.closing {
 		return nil, 503, "processor_unavailable"
 	}
-	ik := owner + "\x00" + key
+	ik := idempotencyKey(owner, key)
 	if id, ok := s.idempotency[ik]; ok {
 		j := s.jobs[id]
 		if j.fingerprint != fp {
@@ -143,7 +146,8 @@ func (s *Service) reserve(owner, key string, r Request, p Params) (*job, int, st
 		}
 		return j, 202, ""
 	}
-	if len(s.jobs) >= s.cfg.MaxRecords || s.retained >= s.cfg.Retained || s.reserved+r.Input.Size+s.cfg.MaxOutput > s.cfg.StorageBudget {
+	need := r.Input.Size + s.cfg.MaxOutput
+	if len(s.jobs) >= s.cfg.MaxRecords || s.retained >= s.cfg.Retained || s.reserved+need > s.cfg.StorageBudget {
 		return nil, 503, "capacity_exhausted"
 	}
 	n := 0
@@ -160,7 +164,7 @@ func (s *Service) reserve(owner, key string, r Request, p Params) (*job, int, st
 		return nil, 503, "storage_unavailable"
 	}
 	id := newID()
-	j := &job{owner: owner, key: key, fingerprint: fp, dir: dir, request: r, params: p, reserved: r.Input.Size + s.cfg.MaxOutput, downloads: map[string]context.CancelFunc{}}
+	j := &job{owner: owner, key: key, fingerprint: fp, dir: dir, request: r, params: p, reserved: need, downloads: map[string]context.CancelFunc{}}
 	j.view = View{Version: "1", Instance: s.instance, ID: id, Status: "uploading", Created: time.Now().UTC(), StatusURL: "/v1/jobs/" + id}
 	s.jobs[id] = j
 	s.idempotency[ik] = id
@@ -173,7 +177,7 @@ func (s *Service) abort(j *job) {
 	defer s.mu.Unlock()
 	s.release(j)
 	delete(s.jobs, j.view.ID)
-	delete(s.idempotency, j.owner+"\x00"+j.key)
+	delete(s.idempotency, idempotencyKey(j.owner, j.key))
 }
 func (s *Service) release(j *job) {
 	if j.reserved > 0 {
@@ -263,7 +267,7 @@ func (s *Service) sweep(now time.Time) {
 		if !j.tombstone.IsZero() {
 			if !now.Before(j.tombstone) && len(j.downloads) == 0 {
 				delete(s.jobs, id)
-				delete(s.idempotency, j.owner+"\x00"+j.key)
+				delete(s.idempotency, idempotencyKey(j.owner, j.key))
 			}
 			continue
 		}

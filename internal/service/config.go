@@ -65,21 +65,30 @@ func FromEnv() (Config, error) {
 	}
 	for k, p := range map[string]*time.Duration{"PROCESS_TIMEOUT_SECONDS": &c.ProcessTimeout, "UPLOAD_TIMEOUT_SECONDS": &c.UploadTimeout, "JOB_TTL_SECONDS": &c.TTL, "TOMBSTONE_TTL_SECONDS": &c.TombstoneTTL} {
 		if v := os.Getenv(k); v != "" {
-			n, e := strconv.ParseInt(v, 10, 32)
-			if e != nil || n < 1 || n > 86400 {
+			n, e := parseSeconds(v)
+			if e != nil {
 				return c, fmt.Errorf("invalid %s", k)
 			}
 			*p = time.Duration(n) * time.Second
 		}
 	}
 	if v := os.Getenv("MAX_DURATION_SECONDS"); v != "" {
-		n, e := strconv.ParseInt(v, 10, 32)
-		if e != nil || n < 1 || n > 86400 {
+		n, e := parseSeconds(v)
+		if e != nil {
 			return c, errors.New("invalid MAX_DURATION_SECONDS")
 		}
 		c.MaxDuration = float64(n)
 	}
 	return c, c.Validate()
+}
+
+// parseSeconds accepts a whole number of seconds from 1 to 86400 (one day).
+func parseSeconds(v string) (int64, error) {
+	n, e := strconv.ParseInt(v, 10, 32)
+	if e != nil || n < 1 || n > 86400 {
+		return 0, errors.New("out of range")
+	}
+	return n, nil
 }
 
 func (c Config) Validate() error {
