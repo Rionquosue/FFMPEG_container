@@ -15,10 +15,14 @@ import (
 func fixtureExecutor(ctx context.Context, dir, tool string, args []string) ([]byte, error) {
 	return RunProcess(ctx, "/usr/bin/"+tool, args, dir)
 }
-func TestMediaOperations(t *testing.T) {
+func requireFFmpeg(t *testing.T) {
+	t.Helper()
 	if _, e := exec.LookPath("ffmpeg"); e != nil {
 		t.Skip("ffmpeg not installed")
 	}
+}
+func TestMediaOperations(t *testing.T) {
+	requireFFmpeg(t)
 	fixtures := t.TempDir()
 	video := filepath.Join(fixtures, "video.mp4")
 	still := filepath.Join(fixtures, "image.png")
@@ -72,9 +76,7 @@ func TestMediaOperations(t *testing.T) {
 	}
 }
 func TestMalformedMedia(t *testing.T) {
-	if _, e := exec.LookPath("ffmpeg"); e != nil {
-		t.Skip("ffmpeg not installed")
-	}
+	requireFFmpeg(t)
 	dir := t.TempDir()
 	data := []byte("#EXTM3U\nhttp://127.0.0.1/secret")
 	os.WriteFile(filepath.Join(dir, "input"), data, 0600)
@@ -110,9 +112,7 @@ func TestBufferIsBounded(t *testing.T) {
 }
 
 func TestDeclaredMIMERejected(t *testing.T) {
-	if _, e := exec.LookPath("ffmpeg"); e != nil {
-		t.Skip("ffmpeg not installed")
-	}
+	requireFFmpeg(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "input")
 	cmd := exec.Command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=64x64", "-frames:v", "1", "-threads", "1", "-f", "image2", "-update", "1", "-c:v", "png", path)
@@ -140,9 +140,7 @@ func TestJPEGQualityScale(t *testing.T) {
 }
 
 func TestAsyncRangeAndRetryableCodes(t *testing.T) {
-	if _, e := exec.LookPath("ffmpeg"); e != nil {
-		t.Skip("ffmpeg not installed")
-	}
+	requireFFmpeg(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "input")
 	cmd := exec.Command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=s=64x64:d=1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-f", "mp4", path)
@@ -200,9 +198,7 @@ func runFixture(t *testing.T, source, op, format, params string) (metadata, stri
 }
 
 func TestVideoExtensions(t *testing.T) {
-	if _, e := exec.LookPath("ffmpeg"); e != nil {
-		t.Skip("ffmpeg not installed")
-	}
+	requireFFmpeg(t)
 	fixtures := t.TempDir()
 	makeFixture := func(name string, args ...string) string {
 		t.Helper()
