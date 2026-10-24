@@ -17,9 +17,9 @@ def request(method, path, body=None, extra=None):
     headers.update(extra or {})
     connection.request(method, path, body, headers)
     response = connection.getresponse()
-    code, headers, data = response.status, dict(response.getheaders()), response.read()
+    result = response.status, dict(response.getheaders()), response.read()
     connection.close()
-    return code, headers, data
+    return result
 
 
 for operation, output, parameters in [

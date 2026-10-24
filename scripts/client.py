@@ -41,11 +41,15 @@ def main():
         response = conn.getresponse()
         return conn, response
 
+    def chunks():
+        with args.file.open("rb") as f:
+            yield from iter(lambda: f.read(65536), b"")
+
+    input_size = args.file.stat().st_size
     digest = hashlib.sha256()
-    with args.file.open("rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            digest.update(chunk)
-    request = {"operation": args.operation, "input": {"size_bytes": args.file.stat().st_size,
+    for chunk in chunks():
+        digest.update(chunk)
+    request = {"operation": args.operation, "input": {"size_bytes": input_size,
                "sha256": digest.hexdigest()}, "parameters": json.loads(args.parameters), "output_format": args.format}
     boundary = uuid.uuid4().hex
     prefix = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"request\"\r\n"
@@ -58,12 +62,11 @@ def main():
     conn.putheader("Authorization", "Bearer " + key)
     conn.putheader("Idempotency-Key", args.idempotency_key or uuid.uuid4().hex)
     conn.putheader("Content-Type", "multipart/form-data; boundary=" + boundary)
-    conn.putheader("Content-Length", str(len(prefix) + args.file.stat().st_size + len(suffix)))
+    conn.putheader("Content-Length", str(len(prefix) + input_size + len(suffix)))
     conn.endheaders()
     conn.send(prefix)
-    with args.file.open("rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            conn.send(chunk)
+    for chunk in chunks():
+        conn.send(chunk)
     conn.send(suffix)
     response = conn.getresponse()
     body = response.read(65536)
@@ -88,19 +91,20 @@ def main():
     if response.status != 200:
         raise RuntimeError(f"Download HTTP {response.status}")
     temp = args.output.with_name(args.output.name + ".partial-" + uuid.uuid4().hex)
+    expected = job["result"]
     digest = hashlib.sha256()
     size = 0
     try:
         with temp.open("xb") as f:
             while chunk := response.read(65536):
                 size += len(chunk)
-                if size > job["result"]["size_bytes"]:
+                if size > expected["size_bytes"]:
                     raise ValueError("Download exceeds expected size")
                 digest.update(chunk)
                 f.write(chunk)
             f.flush()
             os.fsync(f.fileno())
-        if size != job["result"]["size_bytes"] or digest.hexdigest() != job["result"]["sha256"]:
+        if size != expected["size_bytes"] or digest.hexdigest() != expected["sha256"]:
             raise ValueError("Download integrity check failed")
         # Atomic non-overwriting publication on the same filesystem.
         os.link(temp, args.output)

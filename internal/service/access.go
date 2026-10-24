@@ -44,20 +44,11 @@ func NewAccessPolicy(whitelist []netip.Prefix) *AccessPolicy {
 func ParseWhitelist(value string) ([]netip.Prefix, error) {
 	var out []netip.Prefix
 	for _, item := range strings.FieldsFunc(value, func(r rune) bool { return r == ',' || r == ' ' || r == '\n' || r == '\t' }) {
-		if strings.Contains(item, "/") {
-			p, e := netip.ParsePrefix(item)
-			if e != nil {
-				return nil, errors.New("invalid WHITELIST_IPS entry " + strconv.Quote(item))
-			}
-			out = append(out, p.Masked())
-			continue
-		}
-		a, e := netip.ParseAddr(item)
+		p, e := parseWhitelistEntry(item)
 		if e != nil {
 			return nil, errors.New("invalid WHITELIST_IPS entry " + strconv.Quote(item))
 		}
-		a = a.Unmap()
-		out = append(out, netip.PrefixFrom(a, a.BitLen()))
+		out = append(out, p)
 	}
 	if len(out) > 256 {
 		return nil, errors.New("WHITELIST_IPS allows at most 256 entries")
@@ -65,20 +56,31 @@ func ParseWhitelist(value string) ([]netip.Prefix, error) {
 	return out, nil
 }
 
+// parseWhitelistEntry turns a CIDR into its masked prefix and a bare
+// address into a single-host prefix.
+func parseWhitelistEntry(item string) (netip.Prefix, error) {
+	if strings.Contains(item, "/") {
+		p, e := netip.ParsePrefix(item)
+		return p.Masked(), e
+	}
+	a, e := netip.ParseAddr(item)
+	if e != nil {
+		return netip.Prefix{}, e
+	}
+	a = a.Unmap()
+	return netip.PrefixFrom(a, a.BitLen()), nil
+}
+
 func (p *AccessPolicy) Allowed(addr netip.Addr) bool {
 	addr = addr.Unmap()
 	if !addr.IsValid() {
 		return false
 	}
-	if addr.IsLoopback() {
-		return true
-	}
-	for _, prefix := range p.whitelist {
-		if prefix.Contains(addr) {
-			return true
-		}
-	}
-	for _, prefix := range p.attached() {
+	return addr.IsLoopback() || containsAddr(p.whitelist, addr) || containsAddr(p.attached(), addr)
+}
+
+func containsAddr(prefixes []netip.Prefix, addr netip.Addr) bool {
+	for _, prefix := range prefixes {
 		if prefix.Contains(addr) {
 			return true
 		}
@@ -100,17 +102,16 @@ func (p *AccessPolicy) attached() []netip.Prefix {
 // routes of this network namespace. net.Interfaces is not used because it
 // needs a netlink socket, which the API's seccomp filter forbids.
 func attachedSubnets() []netip.Prefix {
-	var out []netip.Prefix
-	if f, e := os.Open("/proc/net/route"); e == nil {
-		out = append(out, parseRoutes4(f)...)
-		f.Close()
-	}
-	if f, e := os.Open("/proc/net/ipv6_route"); e == nil {
-		out = append(out, parseRoutes6(f)...)
-		f.Close()
-	}
-	if out == nil {
-		out = []netip.Prefix{}
+	// Non-nil even when empty, so attached() caches the result.
+	out := []netip.Prefix{}
+	for _, table := range []struct {
+		path  string
+		parse func(io.Reader) []netip.Prefix
+	}{{"/proc/net/route", parseRoutes4}, {"/proc/net/ipv6_route", parseRoutes6}} {
+		if f, e := os.Open(table.path); e == nil {
+			out = append(out, table.parse(f)...)
+			f.Close()
+		}
 	}
 	return out
 }
