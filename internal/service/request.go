@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"strings"
 )
 
 type Request struct {
@@ -38,11 +39,15 @@ var operationParameters = map[string]string{
 	"metadata":      "",
 }
 
+// outputFormats lists the output formats each operation produces, shared by
+// Validate and the capabilities response. Callers must not modify it.
+var outputFormats = map[string][]string{"transcode": {"mp4", "webm"}, "resize": {"jpg", "png"}, "thumbnail": {"jpg", "png"}, "extract_audio": {"m4a", "mp3", "opus"}, "trim": {"mp4", "webm"}, "remux": {"mp4", "webm"}, "metadata": {"json"}}
+
 // OperationParameters returns the accepted parameter names per operation.
 func OperationParameters() map[string][]string {
-	out := map[string][]string{}
+	out := make(map[string][]string, len(operationParameters))
 	for op, names := range operationParameters {
-		out[op] = append([]string{}, splitFields(names)...)
+		out[op] = strings.Fields(names)
 	}
 	return out
 }
@@ -126,20 +131,16 @@ func (r Request) Validate(c Config) (Params, *APIError) {
 	if !ok {
 		return p, invalid("unsupported_operation", "operation", "Unknown operation.")
 	}
-	formats := map[string][]string{"transcode": {"mp4", "webm"}, "resize": {"jpg", "png"}, "thumbnail": {"jpg", "png"}, "extract_audio": {"m4a", "mp3", "opus"}, "trim": {"mp4", "webm"}, "remux": {"mp4", "webm"}, "metadata": {"json"}}
-	if !contains(formats[r.Operation], r.Format) {
+	if !contains(outputFormats[r.Operation], r.Format) {
 		return p, invalid("incompatible_output", "output_format", "This output format is not available for the operation.")
 	}
 	if r.Parameters == nil {
 		return p, invalid("invalid_parameter", "parameters", "Parameters must be an object.")
 	}
-	set := map[string]bool{}
-	for _, f := range splitFields(allowed) {
-		set[f] = true
-	}
+	names := strings.Fields(allowed)
 	for k, v := range r.Parameters {
 		field := "parameters." + k
-		if !set[k] {
+		if !contains(names, k) {
 			return p, invalid("invalid_parameter", field, "Unknown parameter for this operation.")
 		}
 		if bytes.Equal(v, []byte("null")) {
@@ -269,17 +270,4 @@ func contains(ss []string, s string) bool {
 		}
 	}
 	return false
-}
-func splitFields(s string) []string {
-	var out []string
-	start := 0
-	for i := 0; i <= len(s); i++ {
-		if i == len(s) || s[i] == ' ' {
-			if i > start {
-				out = append(out, s[start:i])
-			}
-			start = i + 1
-		}
-	}
-	return out
 }

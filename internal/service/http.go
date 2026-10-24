@@ -25,10 +25,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 func fail(w http.ResponseWriter, status int, code string) {
-	if status == 429 || status == 503 || code == "idempotency_in_progress" {
-		w.Header().Set("Retry-After", "2")
-	}
-	writeJSON(w, status, map[string]any{"error": APIError{Code: code, Message: strings.ReplaceAll(code, "_", " ") + ".", Retryable: status == 429 || status == 503 || code == "idempotency_in_progress", RequestID: w.Header().Get("X-Request-ID")}})
+	failWith(w, status, &APIError{Code: code, Message: strings.ReplaceAll(code, "_", " ") + "."})
 }
 
 // failWith writes a synchronous error carrying a field and message (03, Error model).
@@ -96,7 +93,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, 200, map[string]any{"api_version": "1", "instance_id": s.instance,
-			"operations": map[string][]string{"transcode": {"mp4", "webm"}, "resize": {"jpg", "png"}, "thumbnail": {"jpg", "png"}, "extract_audio": {"m4a", "mp3", "opus"}, "trim": {"mp4", "webm"}, "remux": {"mp4", "webm"}, "metadata": {"json"}},
+			"operations": outputFormats,
 			"parameters": OperationParameters(),
 			"codecs":     map[string]string{"mp4": "h264/aac", "webm": "vp9/opus", "jpg": "mjpeg", "png": "png", "m4a": "aac", "mp3": "mp3", "opus": "opus"},
 			"limits":     map[string]any{"max_upload_bytes": s.cfg.MaxUpload, "max_output_bytes": s.cfg.MaxOutput, "max_duration_seconds": s.cfg.MaxDuration, "max_pixels": s.cfg.MaxPixels, "max_concurrent_jobs": s.cfg.Concurrent, "max_retained_jobs": s.cfg.Retained, "max_jobs_per_consumer": s.cfg.PerConsumer, "job_ttl_seconds": int(s.cfg.TTL.Seconds()), "process_timeout_seconds": int(s.cfg.ProcessTimeout.Seconds()), "upload_timeout_seconds": int(s.cfg.UploadTimeout.Seconds())}})
@@ -107,28 +104,25 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		s.upload(w, r, owner)
 	default:
-		parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/v1/jobs/"), "/")
-		if !strings.HasPrefix(r.URL.Path, "/v1/jobs/") || len(parts) > 2 || len(parts[0]) != 32 {
+		rest, ok := strings.CutPrefix(r.URL.Path, "/v1/jobs/")
+		id, sub, nested := strings.Cut(rest, "/")
+		if !ok || len(id) != 32 || nested && sub != "download" {
 			fail(w, 404, "job_not_found")
 			return
 		}
-		if len(parts) == 2 {
-			if parts[1] != "download" {
-				fail(w, 404, "job_not_found")
-				return
-			}
+		if nested {
 			if r.Method != "GET" {
 				fail(w, 405, "method_not_allowed")
 				return
 			}
-			s.download(w, r, owner, parts[0])
+			s.download(w, r, owner, id)
 			return
 		}
 		switch r.Method {
 		case "GET":
-			s.status(w, r, owner, parts[0])
+			s.status(w, r, owner, id)
 		case "DELETE":
-			s.remove(w, r, owner, parts[0])
+			s.remove(w, r, owner, id)
 		default:
 			fail(w, 405, "method_not_allowed")
 		}
@@ -210,7 +204,7 @@ func (s *Service) upload(w http.ResponseWriter, r *http.Request, owner string) {
 	}()
 	part, e = mr.NextPart()
 	if e != nil || part.FormName() != "file" || len(part.FileName()) > 255 {
-		failWith(w, 400, &APIError{Code: "missing_part", Field: "file", Message: "The second part must be the file."})
+		failWith(w, 400, errFilePart)
 		return
 	}
 	if value := part.Header.Get("Content-Type"); value != "" {
@@ -242,7 +236,7 @@ func (s *Service) upload(w http.ResponseWriter, r *http.Request, owner string) {
 		return
 	}
 	if _, e = mr.NextPart(); e != io.EOF {
-		failWith(w, 400, &APIError{Code: "malformed_request", Message: "Exactly two parts are allowed."})
+		failWith(w, 400, errExtraPart)
 		return
 	}
 	if r.Context().Err() != nil {
@@ -344,7 +338,7 @@ func (s *Service) remove(w http.ResponseWriter, r *http.Request, owner, id strin
 	defer s.mu.Unlock()
 	j, code, msg := s.lookup(owner, id)
 	if code != 0 {
-		if j != nil && (j.view.Status == "deleted" || j.view.Status == "expired") {
+		if code == 410 {
 			w.WriteHeader(204)
 		} else {
 			fail(w, code, msg)
@@ -479,11 +473,17 @@ func (c *cancelReader) Read(p []byte) (int, error) {
 }
 func (c *cancelReader) Seek(o int64, w int) (int64, error) { return c.f.Seek(o, w) }
 
+// Part errors shared by first uploads and replays; failWith copies them.
+var (
+	errFilePart  = &APIError{Code: "missing_part", Field: "file", Message: "The second part must be the file."}
+	errExtraPart = &APIError{Code: "malformed_request", Message: "Exactly two parts are allowed."}
+)
+
 // verifyReplay reads a replayed file part into a hash only, never to disk.
 func verifyReplay(mr *multipart.Reader, size int64, sha string) *APIError {
 	part, e := mr.NextPart()
 	if e != nil || part.FormName() != "file" {
-		return &APIError{Code: "missing_part", Field: "file", Message: "The second part must be the file."}
+		return errFilePart
 	}
 	h := sha256.New()
 	n, e := io.Copy(h, io.LimitReader(part, size+1))
@@ -491,7 +491,7 @@ func verifyReplay(mr *multipart.Reader, size int64, sha string) *APIError {
 		return &APIError{Code: "checksum_mismatch", Field: "input.sha256", Message: "The replayed file does not match the declared checksum."}
 	}
 	if _, e = mr.NextPart(); e != io.EOF {
-		return &APIError{Code: "malformed_request", Message: "Exactly two parts are allowed."}
+		return errExtraPart
 	}
 	return nil
 }
